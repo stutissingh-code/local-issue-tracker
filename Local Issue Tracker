@@ -1,0 +1,503 @@
+// Anonymous Local Issue Tracker
+// Single-file project overview + full frontend (React) and backend (Node/Express) code.
+// --------------------------
+// How this document is organized
+// 1) README & setup instructions
+// 2) File tree
+// 3) package.json (root)
+// 4) Backend: server.js, db.js
+// 5) Frontend: src/App.jsx, src/index.css, public/index.html
+// 6) Notes on anonymity, image handling, exporting per-locality docs (DOCX), deployment, and improvements
+// --------------------------
+
+/*
+README — Quick start
+
+Prereqs: Node 18+, npm.
+
+1) Create a project folder and paste files as below.
+2) Run `npm install` in the root (package.json below will include dependencies for both frontend (Vite + React) and backend).
+3) Run `npm run dev` to start the backend + frontend concurrently (we use concurrently to run both dev servers).
+
+Production: build the frontend with Vite and serve static files from Express in /dist. See 'Deployment' section later.
+
+Security & anonymity notes (read before launching):
+- No authentication: all reports are anonymous by design. Do not collect IPs or personal metadata if you need strict anonymity — the server logs may record IPs. For stronger privacy, deploy on infrastructure that strips or aggregates access logs or use Tor/Onion or host via privacy-respecting proxies.
+- Images: strip EXIF metadata on upload (backend code removes provided EXIF using sharp and re-encodes image). Do not store original uploaded file names or EXIF.
+
+Export: The server includes an endpoint that compiles all reports for a given locality into a DOCX file using the 'docx' npm package, and also produces a consolidated JSON that can be copied into Google Docs manually or programmatically via Google Drive API (requires OAuth; instructions included below).
+*/
+
+// --------------------------
+// File tree (what to create)
+// --------------------------
+// /package.json
+// /server.js
+// /db.js
+// /exportHelpers.js
+// /uploads/   <- image uploads (ensure .gitignore)
+// /public/index.html
+// /src/main.jsx
+// /src/App.jsx
+// /src/index.css
+// /vite.config.js
+// --------------------------
+
+
+// --------------------------
+// package.json
+// --------------------------
+
+{
+  "name": "anon-local-issues",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently \"node server.js\" \"vite\"",
+    "build": "vite build",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "multer": "^1.4.5-lts.1",
+    "sqlite3": "^5.1.6",
+    "better-sqlite3": "^8.6.0",
+    "cors": "^2.8.5",
+    "sharp": "^0.32.4",
+    "docx": "^8.4.0",
+    "concurrently": "^8.2.0",
+    "body-parser": "^1.20.2",
+    "nanoid": "^4.0.0"
+  },
+  "devDependencies": {
+    "vite": "^5.1.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  }
+}
+
+
+// --------------------------
+// db.js — lightweight SQLite wrapper (better-sqlite3)
+// --------------------------
+
+const Database = require('better-sqlite3');
+const path = require('path');
+const db = new Database(path.join(__dirname, 'reports.db'));
+
+// Initialize tables
+db.exec(`
+CREATE TABLE IF NOT EXISTS reports (
+  id TEXT PRIMARY KEY,
+  locality TEXT,
+  title TEXT,
+  description TEXT,
+  image_path TEXT,
+  votes INTEGER DEFAULT 0,
+  created_at INTEGER
+);
+`);
+
+module.exports = db;
+
+
+// --------------------------
+// server.js — Express backend
+// --------------------------
+
+const express = require('express');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
+const sharp = require('sharp');
+const cors = require('cors');
+const bodyParser = require('body-parser');
+const { nanoid } = require('nanoid');
+const db = require('./db');
+const { exportReportsAsDocx } = require('./exportHelpers');
+
+const app = express();
+app.use(cors());
+app.use(bodyParser.json({ limit: '10mb' }));
+app.use(bodyParser.urlencoded({ extended: true }));
+
+// Serve frontend production build if exists
+const publicPath = path.join(__dirname, 'dist');
+if (fs.existsSync(publicPath)) {
+  app.use(express.static(publicPath));
+}
+
+// Uploads folder
+const UPLOADS = path.join(__dirname, 'uploads');
+if (!fs.existsSync(UPLOADS)) fs.mkdirSync(UPLOADS);
+
+// Multer storage (memory -> process image with sharp -> save)
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+
+// Helper to save image with stripped metadata
+async function saveImage(buffer, filename) {
+  const outPath = path.join(UPLOADS, filename);
+  // Use sharp to remove metadata and resize max 1200px
+  await sharp(buffer).resize({ width: 1200, withoutEnlargement: true }).jpeg({ quality: 80 }).toFile(outPath);
+  return outPath;
+}
+
+// Endpoints
+
+// Create a new anonymous report
+app.post('/api/report', upload.single('image'), async (req, res) => {
+  try {
+    const { locality, title, description } = req.body;
+    if (!locality || !title) return res.status(400).json({ error: 'locality and title required' });
+
+    const id = nanoid(12);
+    let image_path = null;
+    if (req.file) {
+      const fname = `${id}.jpg`;
+      await saveImage(req.file.buffer, fname);
+      image_path = `/uploads/${fname}`;
+    }
+    const created_at = Date.now();
+    const stmt = db.prepare('INSERT INTO reports (id, locality, title, description, image_path, votes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    stmt.run(id, locality, title, description || '', image_path, 0, created_at);
+    res.json({ ok: true, id });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'server error' });
+  }
+});
+
+// Vote for a report (just increments votes)
+app.post('/api/vote', (req, res) => {
+  try {
+    const { id } = req.body;
+    if (!id) return res.status(400).json({ error: 'id required' });
+    const stmt = db.prepare('UPDATE reports SET votes = votes + 1 WHERE id = ?');
+    const info = stmt.run(id);
+    if (info.changes === 0) return res.status(404).json({ error: 'not found' });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'server error' });
+  }
+});
+
+// Get reports (with optional locality filter)
+app.get('/api/reports', (req, res) => {
+  const { locality } = req.query;
+  let rows;
+  if (locality) {
+    rows = db.prepare('SELECT id, locality, title, description, image_path, votes, created_at FROM reports WHERE locality = ? ORDER BY votes DESC, created_at DESC').all(locality);
+  } else {
+    rows = db.prepare('SELECT id, locality, title, description, image_path, votes, created_at FROM reports ORDER BY votes DESC, created_at DESC').all();
+  }
+  // Map image_path to full URL if served
+  const base = req.protocol + '://' + req.get('host');
+  rows = rows.map(r => ({ ...r, image_url: r.image_path ? base + r.image_path : null }));
+  res.json(rows);
+});
+
+// Serve uploaded images (static)
+app.use('/uploads', express.static(UPLOADS));
+
+// Export reports for a locality as DOCX or JSON
+app.post('/api/export', async (req, res) => {
+  try {
+    const { locality, format } = req.body;
+    if (!locality) return res.status(400).json({ error: 'locality required' });
+    const rows = db.prepare('SELECT id, locality, title, description, image_path, votes, created_at FROM reports WHERE locality = ? ORDER BY votes DESC, created_at DESC').all(locality);
+    if (rows.length === 0) return res.status(404).json({ error: 'no reports' });
+
+    if (format === 'json') {
+      return res.json({ locality, reports: rows });
+    }
+
+    // DOCX
+    const docBuffer = await exportReportsAsDocx(rows, locality, req.protocol + '://' + req.get('host'));
+    res.setHeader('Content-Disposition', `attachment; filename=reports-${locality}.docx`);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.send(docBuffer);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'server error' });
+  }
+});
+
+// Fallback to frontend
+app.get('*', (req, res) => {
+  const index = path.join(__dirname, 'dist', 'index.html');
+  if (fs.existsSync(index)) return res.sendFile(index);
+  res.status(404).send('Not found');
+});
+
+const PORT = process.env.PORT || 4000;
+app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+
+
+// --------------------------
+// exportHelpers.js — generate DOCX
+// --------------------------
+
+const { Document, Packer, Paragraph, TextRun, HeadingLevel, ImageRun } = require('docx');
+const fs = require('fs');
+const path = require('path');
+
+async function exportReportsAsDocx(rows, locality, baseUrl) {
+  const doc = new Document();
+  doc.addSection({
+    properties: {},
+    children: [
+      new Paragraph({ text: `Reports — ${locality}`, heading: HeadingLevel.TITLE }),
+    ].concat(rows.flatMap(r => buildReportParagraphs(r, baseUrl)))
+  });
+  const buffer = await Packer.toBuffer(doc);
+  return buffer;
+}
+
+function buildReportParagraphs(r, baseUrl) {
+  const created = new Date(r.created_at).toLocaleString();
+  const para = [
+    new Paragraph({ text: r.title, heading: HeadingLevel.HEADING_2 }),
+    new Paragraph({ children: [ new TextRun(`ID: ${r.id} | Votes: ${r.votes} | Created: ${created}`) ] }),
+    new Paragraph({ children: [ new TextRun(r.description || '(no description)') ] }),
+  ];
+  if (r.image_path) {
+    try {
+      const imgPath = path.join(__dirname, r.image_path.replace('/uploads/', 'uploads/'));
+      if (fs.existsSync(imgPath)) {
+        const imageBuffer = fs.readFileSync(imgPath);
+        para.push(new Paragraph({ children: [ new ImageRun({ data: imageBuffer, transformation: { width: 400, height: 300 } }) ] }));
+      } else {
+        para.push(new Paragraph({ children: [ new TextRun(`Image: ${baseUrl}${r.image_path}`) ] }));
+      }
+    } catch (e) {
+      para.push(new Paragraph({ children: [ new TextRun(`Image: ${baseUrl}${r.image_path}`) ] }));
+    }
+  }
+  para.push(new Paragraph({ text: '---' }));
+  return para;
+}
+
+module.exports = { exportReportsAsDocx };
+
+
+// --------------------------
+// Frontend — public/index.html
+// --------------------------
+
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Local Issues — Anonymous Reporter</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+
+
+// --------------------------
+// Frontend — src/main.jsx
+// --------------------------
+
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import App from './App'
+import './index.css'
+
+createRoot(document.getElementById('root')).render(<App />)
+
+
+// --------------------------
+// Frontend — src/index.css (simple Tailwind-like styles without Tailwind installed)
+// --------------------------
+
+/* Minimal CSS. You can replace with Tailwind in real project. */
+body { font-family: Inter, Roboto, sans-serif; background: #f7f7fb; margin: 0; padding: 0; }
+.container { max-width: 900px; margin: 24px auto; padding: 20px; background: white; border-radius: 12px; box-shadow: 0 6px 20px rgba(0,0,0,0.06);} 
+.header { display:flex; justify-content:space-between; align-items:center; }
+input, textarea, select { width:100%; padding:10px; margin:8px 0; border-radius:8px; border:1px solid #ddd }
+button { padding:10px 16px; border-radius:8px; border:0; cursor:pointer }
+.btn-primary { background:#2563eb; color:white }
+.card { border:1px solid #eee; padding:12px; margin:8px 0; border-radius:8px }
+.small { font-size:0.9rem; color:#555 }
+.image-preview { max-width: 100%; border-radius:8px; margin-top:8px }
+
+
+// --------------------------
+// Frontend — src/App.jsx
+// --------------------------
+
+import React, { useEffect, useState } from 'react'
+
+const API_BASE = '' // empty -> same origin; in dev, Vite proxies to backend or run concurrently
+
+export default function App(){
+  const [locality, setLocality] = useState('');
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [image, setImage] = useState(null);
+  const [reports, setReports] = useState([]);
+  const [queryLocality, setQueryLocality] = useState('');
+  const [status, setStatus] = useState('');
+
+  useEffect(()=>{ fetchReports(); }, []);
+
+  async function fetchReports(loc){
+    const q = loc || queryLocality || '';
+    const url = API_BASE + '/api/reports' + (q ? `?locality=${encodeURIComponent(q)}` : '');
+    const res = await fetch(url);
+    const data = await res.json();
+    setReports(data);
+  }
+
+  function handleImageChange(e){
+    const f = e.target.files[0];
+    if (!f) return setImage(null);
+    setImage(f);
+  }
+
+  async function handleSubmit(e){
+    e.preventDefault();
+    if (!locality || !title) return setStatus('Please fill locality and title');
+    setStatus('Submitting...');
+    const form = new FormData();
+    form.append('locality', locality.trim());
+    form.append('title', title.trim());
+    form.append('description', description.trim());
+    if (image) form.append('image', image);
+    const res = await fetch(API_BASE + '/api/report', { method: 'POST', body: form });
+    const j = await res.json();
+    if (j.ok) {
+      setStatus('Submitted!');
+      setLocality(''); setTitle(''); setDescription(''); setImage(null);
+      fetchReports(queryLocality || locality);
+    } else setStatus('Error: ' + (j.error || 'unknown'));
+  }
+
+  async function vote(id){
+    await fetch(API_BASE + '/api/vote', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+    fetchReports(queryLocality);
+  }
+
+  async function exportDocx(){
+    if (!queryLocality) return alert('Enter locality to export');
+    const res = await fetch(API_BASE + '/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ locality: queryLocality, format: 'docx' }) });
+    if (!res.ok) return alert('Export failed');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = `reports-${queryLocality}.docx`; a.click();
+  }
+
+  return (
+    <div className="container">
+      <div className="header">
+        <h1>Anonymous Local Issue Tracker</h1>
+        <div className="small">Keep reports anonymous — no accounts required</div>
+      </div>
+
+      <form className="card" onSubmit={handleSubmit}>
+        <h3>Report an issue (anonymous)</h3>
+        <label className="small">Locality / Ward / Area</label>
+        <input value={locality} onChange={e=>setLocality(e.target.value)} placeholder="e.g., Ward 12, East Market" />
+        <label className="small">Title</label>
+        <input value={title} onChange={e=>setTitle(e.target.value)} placeholder="Broken streetlight near bus stop" />
+        <label className="small">Description</label>
+        <textarea value={description} onChange={e=>setDescription(e.target.value)} rows={4} placeholder="Add extra details, timing, safe/unsafe, etc." />
+        <label className="small">Photo (optional). EXIF will be stripped for privacy.</label>
+        <input type="file" accept="image/*" onChange={handleImageChange} />
+        {image && <img className="image-preview" src={URL.createObjectURL(image)} alt="preview" />}
+        <div style={{display:'flex', gap:10, marginTop:10}}>
+          <button className="btn-primary" type="submit">Submit</button>
+          <button type="button" onClick={()=>{ setLocality(''); setTitle(''); setDescription(''); setImage(null); setStatus(''); }}>Reset</button>
+        </div>
+        <div className="small">{status}</div>
+      </form>
+
+      <div className="card">
+        <h3>Browse & Export</h3>
+        <div className="small">Enter locality to filter; export compiles a DOCX per locality.</div>
+        <input value={queryLocality} onChange={e=>setQueryLocality(e.target.value)} placeholder="Enter locality to view or export" />
+        <div style={{display:'flex', gap:8, marginTop:8}}>
+          <button onClick={()=>fetchReports(queryLocality)} className="btn-primary">View</button>
+          <button onClick={exportDocx}>Export DOCX</button>
+        </div>
+      </div>
+
+      <div>
+        {reports.length === 0 && <div className="small">No reports to show.</div>}
+        {reports.map(r=> (
+          <div className="card" key={r.id}>
+            <div style={{display:'flex', justifyContent:'space-between'}}>
+              <div>
+                <strong>{r.title}</strong>
+                <div className="small">{r.locality} • {new Date(r.created_at).toLocaleString()}</div>
+              </div>
+              <div style={{textAlign:'right'}}>
+                <div className="small">Votes: {r.votes}</div>
+                <button onClick={()=>vote(r.id)}>👍 Vote</button>
+              </div>
+            </div>
+            <p className="small">{r.description}</p>
+            {r.image_url && <img src={r.image_url} className="image-preview" alt="report" />}
+          </div>
+        ))}
+      </div>
+
+      <footer style={{marginTop:20}} className="small">Notes: This prototype prioritizes anonymity—remove server logs and handle IPs carefully in production.</footer>
+    </div>
+  )
+}
+
+
+// --------------------------
+// vite.config.js (very small)
+// --------------------------
+
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173,
+    proxy: {
+      '/api': 'http://localhost:4000'
+    }
+  }
+})
+
+
+// --------------------------
+// Deployment & Docs per locality (Google Docs / Word)
+// --------------------------
+
+/*
+- The /api/export endpoint returns a DOCX file ready to share. That DOCX is a consolidated Word document for the locality.
+- To automatically push to Google Docs:
+  1) Create a Google Cloud Project and enable Drive API.
+  2) Implement OAuth2 server-side flow; after authorizing, use the Drive API to upload the generated DOCX and get a shareable link. This requires an OAuth client and storing tokens securely; because this app is anonymous, do NOT let per-report identity tie to OAuth tokens.
+  3) Alternatively, export JSON (format: {locality, reports: [...]}) using format='json' and paste into a Google Doc template or use Apps Script to convert JSON to a doc.
+
+Anonymity checklist:
+- Do NOT log or store request IP addresses (configure your infrastructure or delete logs regularly).
+- Strip EXIF & metadata from images (we do via sharp).
+- Do not capture or ask for contact info.
+- Optionally add a Tor/Onion service or privacy proxy to reduce linkability.
+
+Suggested improvements:
+- Add captcha or rate-limiting to reduce spam while keeping anonymity (e.g., limits per IP range).
+- Allow local moderators to flag false reports.
+- Add an export to CSV for smaller gov workflows.
+- Add verification tools (e.g., multiple independent photos, timestamps) while still preserving identities.
+
+Legal & Ethical note:
+- When exposing reports, make sure you have a moderation policy and takedown process. Avoid doxxing individuals or posting private content.
+
+*/
+
+// End of document
